@@ -11,38 +11,53 @@ warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
 import json
 import time
 from datetime import datetime
-from typing import List, Dict
+from typing import Dict, List, Optional
 
 import pandas as pd
-import numpy as np
 
 from polymarket_fetcher import PolymarketFetcher
 from prediction_model import PolymarketPredictor, create_predictor
 
+# ─── Named constants ─────────────────────────────────────────────────────────
+MAX_TRADES_LIMIT = 500          # Max trades to fetch per market
+RSI_OVERBOUGHT = 70             # RSI overbought threshold
+RSI_OVERSOLD = 30               # RSI oversold threshold
+HIGH_VOLATILITY_THRESHOLD = 0.05  # High-volatility signal threshold
+OBI_SIGNAL_THRESHOLD = 0.3      # Order Book Imbalance signal threshold
+DEFAULT_DAYS_REMAINING = 30     # Fallback days remaining for terminal risk
+MIN_EV_DISPLAY_THRESHOLD = 0.02  # Minimum expected value to display signal
+MIN_KELLY_DISPLAY_SIZE = 50     # Minimum Kelly position size to display ($)
+MIN_VOLUME_THRESHOLD = 1000     # Minimum 24h volume for active markets ($)
+RESOLVED_PRICE_UPPER = 0.95    # Upper price bound for effectively resolved markets
+RESOLVED_PRICE_LOWER = 0.05    # Lower price bound for effectively resolved markets
+API_SLEEP_INTERVAL = 0.2       # Sleep between market API calls (seconds)
 
-def print_header():
+
+def print_header() -> None:
+    """Print the application header banner."""
     print("\n" + "="*65)
     print("   🎯 POLYMARKET LIVE PREDICTIONS")
     print("   State-of-the-Art ML (XGBoost + LightGBM + Stacking)")
     print("="*65)
 
 
-def analyze_market(predictor, fetcher, market, show_details=False):
-    """Analyze a single market and return prediction"""
-    
+def analyze_market(predictor: PolymarketPredictor, fetcher: PolymarketFetcher,
+                   market: Dict, show_details: bool = False) -> Dict:
+    """Analyze a single market and return prediction."""
+
     yes_token, _ = fetcher.get_token_ids_for_market(market)
-    
+
     prices_str = market.get('outcomePrices', '[0.5, 0.5]')
     try:
         prices = json.loads(prices_str) if isinstance(prices_str, str) else prices_str
         current_price = float(prices[0]) if prices else 0.5
-    except:
+    except (json.JSONDecodeError, ValueError, IndexError, TypeError):
         current_price = 0.5
-    
+
     # Fetch REAL trade data from Polymarket API
     trades_df = pd.DataFrame()
     if yes_token:
-        trades = fetcher.get_trades(yes_token, limit=500)
+        trades = fetcher.get_trades(yes_token, limit=MAX_TRADES_LIMIT)
         if trades:
             trades_df = fetcher.trades_to_dataframe(trades)
     
@@ -74,34 +89,34 @@ def analyze_market(predictor, fetcher, market, show_details=False):
     
     insights = []
     rsi = prediction['rsi'] * 100
-    if rsi > 70:
+    if rsi > RSI_OVERBOUGHT:
         insights.append(f"Overbought (RSI: {rsi:.0f}) - potential reversal")
-    elif rsi < 30:
+    elif rsi < RSI_OVERSOLD:
         insights.append(f"Oversold (RSI: {rsi:.0f}) - potential bounce")
-    
-    if prediction['volatility'] > 0.05:
+
+    if prediction['volatility'] > HIGH_VOLATILITY_THRESHOLD:
         insights.append(f"High volatility: {prediction['volatility']:.1%}")
-    
+
     # Order Book Imbalance signal (from microstructure analysis)
     obi = prediction.get('order_book_imbalance', 0)
-    if abs(obi) > 0.3:
+    if abs(obi) > OBI_SIGNAL_THRESHOLD:
         if obi > 0:
             insights.append(f"Strong bid pressure (OBI: {obi:.2f})")
         else:
             insights.append(f"Strong ask pressure (OBI: {obi:.2f})")
     
     # Terminal risk warning
-    days = prediction.get('days_remaining', 30)
+    days = prediction.get('days_remaining', DEFAULT_DAYS_REMAINING)
     if days < 7:
         reduction = prediction.get('terminal_risk_reduction', 1.0)
         insights.append(f"⚠️ Terminal risk: {days:.0f} days left (pos reduced {(1-reduction)*100:.0f}%)")
     
     # Expected Value
     ev = prediction.get('expected_value', 0)
-    if abs(ev) > 0.02:
+    if abs(ev) > MIN_EV_DISPLAY_THRESHOLD:
         insights.append(f"Expected Value: {ev:+.1%}")
-    
-    if prediction['kelly_size'] > 50:
+
+    if prediction['kelly_size'] > MIN_KELLY_DISPLAY_SIZE:
         insights.append(f"Kelly position: ${prediction['kelly_size']:.0f}")
     
     if not insights:
@@ -128,7 +143,7 @@ def analyze_market(predictor, fetcher, market, show_details=False):
     }
 
 
-def print_prediction(analysis, rank=None):
+def print_prediction(analysis: Dict, rank: Optional[int] = None) -> None:
     """Print a single market prediction"""
     pred = analysis['prediction']
     question = analysis.get('question', 'Unknown')[:50]
@@ -158,8 +173,8 @@ def print_prediction(analysis, rank=None):
         print(f"   💡 {analysis['insights'][0]}") 
 
 
-def run_single_analysis(num_markets=10):
-    """Run a single prediction analysis"""
+def run_single_analysis(num_markets: int = 10) -> None:
+    """Run a single prediction analysis."""
     
     print_header()
     
@@ -175,7 +190,7 @@ def run_single_analysis(num_markets=10):
     active_markets = []
     for m in markets:
         volume = float(m.get('volume24hr', 0) or 0)
-        if volume <= 1000:
+        if volume <= MIN_VOLUME_THRESHOLD:
             continue
             
         # Get price to check if effectively resolved
@@ -183,12 +198,12 @@ def run_single_analysis(num_markets=10):
         try:
             prices = json.loads(prices_str) if isinstance(prices_str, str) else prices_str
             price = float(prices[0]) if prices else 0.5
-        except:
+        except (json.JSONDecodeError, ValueError, IndexError, TypeError):
             price = 0.5
-        
+
         # Skip "effectively resolved" markets (price at >=95% or <=5%)
         # These have minimal trading opportunity
-        if price >= 0.95 or price <= 0.05:
+        if price >= RESOLVED_PRICE_UPPER or price <= RESOLVED_PRICE_LOWER:
             continue
             
         active_markets.append(m)
@@ -203,7 +218,7 @@ def run_single_analysis(num_markets=10):
             analysis = analyze_market(predictor, fetcher, market)
             predictions.append(analysis)
             print_prediction(analysis, rank=i+1)
-            time.sleep(0.2)
+            time.sleep(API_SLEEP_INTERVAL)
         except Exception as e:
             print(f"⚠️ Error: {e}")
     

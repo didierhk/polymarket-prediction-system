@@ -14,6 +14,14 @@ import json
 from functools import lru_cache
 import numpy as np
 
+# ─── Named constants ─────────────────────────────────────────────────────────
+RATE_LIMIT_BASE_WAIT = 5       # Base wait seconds when rate limited (doubles per retry)
+MIN_VALID_PRICE = 0.01         # Minimum valid market price (below = likely resolved)
+MAX_VALID_PRICE = 0.99         # Maximum valid market price (above = likely resolved)
+MIN_PRICE_HISTORY_POINTS = 10  # Minimum price history points for momentum/volatility calc
+MIN_LABEL_HISTORY_POINTS = 20  # Minimum price history points for outcome label generation
+RECENT_WINDOW = 5              # Recent price window size for label generation
+
 
 class RateLimiter:
     """Simple rate limiter to avoid API throttling"""
@@ -22,8 +30,8 @@ class RateLimiter:
         self.min_interval = 1.0 / calls_per_second
         self.last_call = 0
     
-    def wait(self):
-        """Wait if necessary to respect rate limit"""
+    def wait(self) -> None:
+        """Wait if necessary to respect rate limit."""
         elapsed = time.time() - self.last_call
         if elapsed < self.min_interval:
             time.sleep(self.min_interval - elapsed)
@@ -112,7 +120,7 @@ class PolymarketFetcher:
                     
             except requests.exceptions.HTTPError as e:
                 if e.response.status_code == 429:  # Rate limited
-                    wait_time = 5 * (2 ** attempt)
+                    wait_time = RATE_LIMIT_BASE_WAIT * (2 ** attempt)
                     self._log(f"Rate limited, waiting {wait_time}s")
                     time.sleep(wait_time)
                 elif e.response.status_code >= 500:
@@ -379,6 +387,7 @@ class PolymarketFetcher:
             result['latest_trade'] = latest.isoformat()
             result['age_hours'] = round(age, 2)
             
+            # AUDIT: needs test — stale cache fallback path (API fails, returns stale data)
             if age > max_age_hours:
                 result['is_fresh'] = False
                 result['warning'] = f"Data is {age:.1f} hours old (max: {max_age_hours}h)"
@@ -477,11 +486,11 @@ class PolymarketFetcher:
             try:
                 prices = json.loads(prices_str) if isinstance(prices_str, str) else prices_str
                 current_price = float(prices[0]) if prices else 0.5
-            except:
+            except (json.JSONDecodeError, ValueError):
                 current_price = 0.5
-            
+
             # Skip if price is extreme (likely already resolved)
-            if current_price < 0.01 or current_price > 0.99:
+            if current_price < MIN_VALID_PRICE or current_price > MAX_VALID_PRICE:
                 current_price = np.clip(current_price, 0.01, 0.99)
             
             # Get real order book data
@@ -509,7 +518,7 @@ class PolymarketFetcher:
             price_history = self.get_prices_history(yes_token, interval='1w', fidelity=60)
             
             # Calculate real momentum and volatility from price history
-            if len(price_history) >= 10:
+            if len(price_history) >= MIN_PRICE_HISTORY_POINTS:
                 prices_arr = price_history['price'].values
                 momentum = (prices_arr[-1] - prices_arr[0]) / max(prices_arr[0], 0.01)
                 volatility = np.std(np.diff(prices_arr)) if len(prices_arr) > 1 else 0.02
@@ -545,12 +554,12 @@ class PolymarketFetcher:
             
             # Determine outcome using PRICE HISTORY (not just current price)
             # This creates better training labels based on actual price movement
-            if len(price_history) >= 20:
+            if len(price_history) >= MIN_LABEL_HISTORY_POINTS:
                 prices_arr = price_history['price'].values
                 # Use first half as "past" features, last price as "outcome"
                 mid_point = len(prices_arr) // 2
                 past_avg = np.mean(prices_arr[:mid_point])
-                recent_avg = np.mean(prices_arr[-5:])  # Last 5 points
+                recent_avg = np.mean(prices_arr[-RECENT_WINDOW:])  # Last N points
                 
                 # Outcome: did price go UP (1) or DOWN (0)?
                 outcome = 1 if recent_avg > past_avg else 0
@@ -606,7 +615,7 @@ class PolymarketFetcher:
             if isinstance(clob_tokens, str):
                 try:
                     tokens = json.loads(clob_tokens)
-                except:
+                except (json.JSONDecodeError, ValueError):
                     tokens = []
             else:
                 tokens = clob_tokens
@@ -640,9 +649,9 @@ class PolymarketFetcher:
         try:
             prices = json.loads(prices_str) if isinstance(prices_str, str) else prices_str
             yes_price = float(prices[0]) if prices else 0.5
-        except:
+        except (json.JSONDecodeError, ValueError, IndexError):
             yes_price = 0.5
-        
+
         return {
             'question': market.get('question', 'Unknown'),
             'yes_price': yes_price,
@@ -652,8 +661,8 @@ class PolymarketFetcher:
             'end_date': market.get('endDate'),
         }
     
-    def clear_cache(self):
-        """Clear all cached data"""
+    def clear_cache(self) -> None:
+        """Clear all cached data."""
         self._markets_cache.clear()
         self._cache_timestamps.clear()
         self._log("Cache cleared")

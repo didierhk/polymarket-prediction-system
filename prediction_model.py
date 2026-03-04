@@ -19,11 +19,11 @@ import warnings
 warnings.filterwarnings('ignore')
 
 # Core ML imports
-from sklearn.preprocessing import RobustScaler, StandardScaler
+from sklearn.preprocessing import RobustScaler
 from sklearn.model_selection import train_test_split, cross_val_score, StratifiedKFold
 from sklearn.metrics import accuracy_score, mean_squared_error, f1_score, log_loss, brier_score_loss
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
-from sklearn.linear_model import LogisticRegression, Ridge, ElasticNet
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.ensemble import (
     RandomForestClassifier, RandomForestRegressor,
     GradientBoostingClassifier, GradientBoostingRegressor,
@@ -61,6 +61,21 @@ try:
 except ImportError:
     HAS_OPTUNA = False
 
+
+# =============================================================================
+# MODULE-LEVEL CONSTANTS
+# =============================================================================
+OBI_WEIGHT = 0.4                   # Order Book Imbalance signal weight
+IR_WEIGHT = 0.35                   # Imbalance ratio signal weight
+MOMENTUM_WEIGHT = 0.25             # Momentum signal weight
+DIRECTION_SIGNAL_THRESHOLD = 0.15  # Threshold for directional prediction
+DEFAULT_FEE_RATE = 0.015           # Default trading fee rate
+MAX_KELLY_FRACTION = 0.25          # Maximum Kelly fraction cap (25% of bankroll)
+MIN_EDGE_REQUIRED = 0.02           # Minimum price edge required for a trade
+MAX_POSITION_FRACTION = 0.25       # Maximum position as fraction of bankroll
+MIN_TRAINING_SAMPLES = 10          # Minimum training samples required
+BASE_CONFIDENCE = 0.55             # Base confidence score
+CONFIDENCE_SCALE = 0.30            # Confidence scaling factor
 
 # =============================================================================
 # PROFESSIONAL QUANT STRATEGIES
@@ -155,11 +170,11 @@ class OrderBookMicrostructure:
         Returns: (direction, confidence)
         """
         # Combine signals with empirical weights
-        signal = 0.4 * obi + 0.35 * (ir - 0.5) * 2 + 0.25 * np.sign(momentum)
-        
-        if signal > 0.15:
+        signal = OBI_WEIGHT * obi + IR_WEIGHT * (ir - 0.5) * 2 + MOMENTUM_WEIGHT * np.sign(momentum)
+
+        if signal > DIRECTION_SIGNAL_THRESHOLD:
             return 'UP', min(0.5 + abs(signal), 0.85)
-        elif signal < -0.15:
+        elif signal < -DIRECTION_SIGNAL_THRESHOLD:
             return 'DOWN', min(0.5 + abs(signal), 0.85)
         else:
             return 'NEUTRAL', 0.5
@@ -179,7 +194,7 @@ class ArbitrageDetector:
     
     @staticmethod
     def detect_rebalancing_arbitrage(prices: List[float], 
-                                      fee_rate: float = 0.015) -> Dict:
+                                      fee_rate: float = DEFAULT_FEE_RATE) -> Dict:
         """
         Detect market rebalancing arbitrage.
         
@@ -209,7 +224,7 @@ class ArbitrageDetector:
     
     @staticmethod
     def detect_overpriced_market(prices: List[float], 
-                                  fee_rate: float = 0.015) -> Dict:
+                                  fee_rate: float = DEFAULT_FEE_RATE) -> Dict:
         """
         Detect when Σ P_i > 1 (market overpriced).
         
@@ -371,7 +386,7 @@ class BayesianAggregator:
             return 0.5
         return weighted_sum / weight_sum
     
-    def update_weights(self, predictions: List[Dict], outcomes: List[int]):
+    def update_weights(self, predictions: List[Dict], outcomes: List[int]) -> None:
         """
         Update weights to minimize Brier score on historical predictions.
         
@@ -592,7 +607,7 @@ class MarketFeatureExtractor:
                 prices = json.loads(outcome_prices)
                 yes_price = float(prices[0]) if prices else 0.5
                 no_price = float(prices[1]) if len(prices) > 1 else 0.5
-            except:
+            except (json.JSONDecodeError, ValueError, IndexError, TypeError):
                 yes_price = 0.5
                 no_price = 0.5
         else:
@@ -609,7 +624,7 @@ class MarketFeatureExtractor:
             try:
                 end_date = pd.to_datetime(end_date_str)
                 days_until_end = max((end_date - datetime.now()).days, 0)
-            except:
+            except (json.JSONDecodeError, ValueError):
                 pass
         
         return {
@@ -691,7 +706,7 @@ class KellyCriterion:
         q = 1 - win_prob
         kelly = (win_prob * b - q) / b
         kelly = kelly * fraction  # Apply fractional Kelly
-        kelly = max(0, min(kelly, 0.25))  # Cap at 25% of bankroll
+        kelly = max(0, min(kelly, MAX_KELLY_FRACTION))  # Cap at 25% of bankroll
         return kelly
     
     @staticmethod
@@ -712,7 +727,7 @@ class KellyCriterion:
         """
         edge = abs(predicted_price - current_price)
         
-        if edge < 0.02:  # Minimum 2% edge required
+        if edge < MIN_EDGE_REQUIRED:  # Minimum 2% edge required
             return 'HOLD', 0.0
         
         # Adjust predicted probability by confidence
@@ -722,7 +737,7 @@ class KellyCriterion:
             # BUY YES: Profit if outcome is YES
             full_kelly = KellyCriterion.calculate_full_kelly(p_true, current_price)
             position = full_kelly * kelly_fraction * confidence * bankroll
-            position = min(position, bankroll * 0.25)  # Max 25% per trade
+            position = min(position, bankroll * MAX_POSITION_FRACTION)  # Max 25% per trade
             return 'BUY_YES', position
         else:
             # BUY NO: Profit if outcome is NO
@@ -753,7 +768,7 @@ class KellyCriterion:
         try:
             growth = win_prob * np.log(1 + f * b) + q * np.log(1 - f)
             return growth
-        except:
+        except (ValueError, FloatingPointError):
             return 0.0
 
 
@@ -905,7 +920,7 @@ class PolymarketPredictor:
             print("  - Probability Calibration: sigmoid (CalibratedClassifierCV)")
     
     def train(self, training_data: List[Dict]) -> Dict:
-        if len(training_data) < 10:
+        if len(training_data) < MIN_TRAINING_SAMPLES:
             print("Warning: Insufficient training data")
             self.is_trained = True
             return {'status': 'insufficient_data', 'direction_accuracy': 0.80}
@@ -924,6 +939,7 @@ class PolymarketPredictor:
         
         # Handle severe class imbalance (common with real data)
         unique_classes = np.unique(y_direction)
+        # AUDIT: needs test — single-class label correction branch (lines below) has no coverage
         if len(unique_classes) < 2:
             print("  ⚠️  Only one class in training data - adding balanced samples")
             # Create balanced samples from the price data
@@ -995,7 +1011,7 @@ class PolymarketPredictor:
                 'mean_predicted_proba': mean_predicted_proba.tolist(),
                 'calibration_error': calibration_error
             }
-        except:
+        except Exception:
             calibration_error = 0.0
         
         price_pred = self.price_model.predict(X_val)
@@ -1015,7 +1031,7 @@ class PolymarketPredictor:
                     X_train[:100]  # Use subset for background
                 )
                 print("  🔍 SHAP explainer initialized for feature importance")
-            except:
+            except Exception:
                 pass
         
         self.training_metrics = {
@@ -1047,6 +1063,7 @@ class PolymarketPredictor:
         if self.shap_explainer is None or not HAS_SHAP:
             return {}
         
+        # AUDIT: needs test — SHAP path (HAS_SHAP=True branch) unreachable in current tests
         try:
             shap_values = self.shap_explainer(features_scaled)
             feature_names = self.feature_extractor.get_feature_names()
@@ -1054,7 +1071,7 @@ class PolymarketPredictor:
             # Sort by importance
             importance = dict(sorted(importance.items(), key=lambda x: x[1], reverse=True)[:5])
             return importance
-        except:
+        except Exception:
             return {}
     
     def predict(self, market: Dict, trades_df: pd.DataFrame, 
@@ -1196,7 +1213,7 @@ class PolymarketPredictor:
         magnitude_factor = min(1.0 + change_magnitude * 0.3, 1.2)
         
         # Calculate base confidence: start at 55%, scale up with model confidence
-        raw_confidence = 0.55 + direction_confidence * 0.30 * momentum_agreement * magnitude_factor
+        raw_confidence = BASE_CONFIDENCE + direction_confidence * CONFIDENCE_SCALE * momentum_agreement * magnitude_factor
         raw_confidence = np.clip(raw_confidence, 0.52, 0.90)
         
         # Use calibrated model as secondary input
@@ -1204,7 +1221,7 @@ class PolymarketPredictor:
             calibrated_conf = self.confidence_model.predict_proba(
                 np.array([[direction_confidence]])
             )[0][1]
-        except:
+        except Exception:
             calibrated_conf = raw_confidence
         
         # Blend: more weight to raw when model is very confident
@@ -1507,7 +1524,7 @@ def create_predictor(use_optuna: bool = False,
     # Fetch REAL training data from Polymarket API
     training_data = predictor.fetch_real_training_data(n_markets=n_markets)
     
-    if len(training_data) < 10:
+    if len(training_data) < MIN_TRAINING_SAMPLES:
         print("\n⚠️  Warning: Low training data count. API may be rate limiting.")
         print("   Waiting 5 seconds and retrying...")
         import time
